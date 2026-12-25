@@ -243,7 +243,7 @@ public class MainActivity extends Activity implements Looks.Lit {
         pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pf.addDataScheme("package");
         registerReceiver(packages, pf);
-        if (updating) showUpdater(hp().getString(Updater.K_TO, ""), true); else findDownloaded();
+        if (updating) showUpdater(hp().getString(Updater.K_TO, ""), true, hp().getBoolean(Updater.K_AGAIN, false)); else findDownloaded();
     }
 
     @Override
@@ -2368,7 +2368,7 @@ public class MainActivity extends Activity implements Looks.Lit {
         f.addView(logo, lp(-2, dp(58), Gravity.CENTER_VERTICAL | Gravity.END, 0, 0, dp(68), 0));
         LinearLayout acts = new LinearLayout(this);
         acts.setOrientation(LinearLayout.HORIZONTAL);
-        updBtn = footPill("Sprawdź aktualizacje", this::checkUpdate);
+        updBtn = footPill("Aktualizacje", this::showLauncherUpdate);
         rebootBtn = footPill("Uruchom ponownie TV", this::confirmReboot);
         acts.addView(updBtn);
         acts.addView(rebootBtn, llp(-2, -2, dp(12), 0, 0, 0));
@@ -2412,7 +2412,6 @@ public class MainActivity extends Activity implements Looks.Lit {
 
     private void checkUpdate() {
         if (updBusy) return;
-        if (updVersion != null && updFile().exists() && hp().getString("upddone", "").equals(updVersion)) { askInstall(); return; }
         updBtn.setText("Sprawdzanie…");
         fetchRelease(true);
     }
@@ -2424,6 +2423,7 @@ public class MainActivity extends Activity implements Looks.Lit {
             try {
                 org.json.JSONObject r = new org.json.JSONObject(netGet("https://api.github.com/repos/" + UPDATE_REPO + "/releases/latest"));
                 String tag = r.getString("tag_name");
+                hp().edit().putString("updnotes", r.optString("body")).putString("updnotesv", tag.replaceFirst("^v", "")).putLong("updcheck", System.currentTimeMillis()).apply();
                 String url = null;
                 org.json.JSONArray as = r.getJSONArray("assets");
                 for (int i = 0; i < as.length(); i++) {
@@ -2446,11 +2446,11 @@ public class MainActivity extends Activity implements Looks.Lit {
             final String m = msg;
             updBusy = false;
             runOnUiThread(() -> {
-                updBtn.setText(updVersion != null && m == null ? "Zainstaluj " + updVersion : "Sprawdź aktualizacje");
+                updBtn.setText(updVersion != null && m == null ? "Zainstaluj " + updVersion : "Aktualizacje");
                 updateFooter();
                 if (!interactive) return;
                 if (m != null) android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show();
-                else askInstall();
+                else showLauncherUpdate();
             });
         }).start();
     }
@@ -2471,21 +2471,63 @@ public class MainActivity extends Activity implements Looks.Lit {
         if (!tmp.renameTo(out)) throw new java.io.IOException("rename");
     }
 
-    private void askInstall() {
-        ask("Aktualizacja " + updVersion, "Nowa wersja launchera jest pobrana. Zainstalować teraz? Ekran główny uruchomi się ponownie.",
-                menuRow("Zainstaluj", 29, this::installUpdate), menuRow("Później", 21, () -> { }));
+    /** Everything about the launcher's own version in one panel. */
+    private void showLauncherUpdate() {
+        final String mine = myVersion();
+        boolean ready = updVersion != null && !updBusy && updFile().exists() && cmpVer(updVersion, mine) > 0;
+        List<View> rows = new ArrayList<>();
+        if (ready) rows.add(menuRow("Zainstaluj " + updVersion, 29, this::installUpdate));
+        else {
+            long at = hp().getLong("updcheck", 0);
+            Sheet.Row c = menuRow("Sprawdź aktualizacje", 29, this::checkUpdate);
+            if (updBusy) c.value("trwa…");
+            else if (at > 0) c.value(new SimpleDateFormat(android.text.format.DateUtils.isToday(at) ? "'dziś' H:mm" : "d.MM", new Locale("pl")).format(new java.util.Date(at)));
+            rows.add(c);
+        }
+        if (!hp().getString("updnotes", "").trim().isEmpty())
+            rows.add(new Sheet.Row(this, skin, "Co nowego w " + hp().getString("updnotesv", ""), 19).run(() -> { closeSheet(false); showNotes(); }));
+        rows.add(menuRow("Zainstaluj ponownie " + mine, 27, () -> showUpdater(mine, false, true)));
+        rows.add(ccToggle("Aktualizuj automatycznie", 25, new boolean[]{hp().getBoolean("updauto", false)}, on ->
+                hp().edit().putBoolean("updauto", on).apply()));
+        Sheet s = new Sheet(this, skin).center(440).message(ready
+                ? "Nowa wersja jest pobrana. Instalacja trwa do pół minuty, a ustawienia i dock zostają."
+                : "Ponowna instalacja naprawia uszkodzony launcher. Automatyczna rusza, gdy telewizor przez 10 minut stoi bezczynnie na ekranie głównym.");
+        s.push("TV Home " + mine, rows);
+        openSheet(s, null, "launcher update");
     }
+
+    private void showNotes() {
+        StringBuilder b = new StringBuilder();
+        for (String line : hp().getString("updnotes", "").split("\r?\n")) {
+            String l = line.trim().replace("**", "").replace("`", "");
+            if (l.isEmpty()) continue;
+            if (!l.startsWith("- ")) break; // the list of changes; what follows is for people installing by hand
+            if (b.length() + l.length() > 760) { b.append("\n…"); break; }
+            if (b.length() > 0) b.append('\n');
+            b.append("•  ").append(l.substring(2));
+        }
+        Sheet s = new Sheet(this, skin).center(560).message(b.length() == 0 ? "To wydanie nie ma opisu zmian." : b.toString());
+        s.push("Co nowego w " + hp().getString("updnotesv", ""), Arrays.asList(menuRow("Wróć", 21, this::showLauncherUpdate)));
+        openSheet(s, null, "notes");
+    }
+
+    /** Idle for ten minutes on the home screen: nobody is watching, so a downloaded update may go in. */
+    private final Runnable autoInstall = () -> {
+        if (!this.idle || !this.resumedNow || updBusy || updVersion == null || !updFile().exists() || !hp().getBoolean("updauto", false)) return;
+        exitIdle(true);
+        installUpdate();
+    };
 
     private Updater updater;
 
     /** Silent install through the TV's own adbd (same one-time permission as the reboot button), shown step by step. */
-    private void installUpdate() { showUpdater(updVersion, false); }
+    private void installUpdate() { showUpdater(updVersion, false, false); }
 
-    private void showUpdater(String to, boolean goOn) {
+    private void showUpdater(String to, boolean goOn, boolean again) {
         if (updater != null) return;
         closeSheet(false);
         String mine = myVersion();
-        updater = new Updater(this, skin, goOn ? hp().getString(Updater.K_FROM, mine) : mine, to, this::closeUpdater);
+        updater = new Updater(this, skin, goOn ? hp().getString(Updater.K_FROM, mine) : mine, to, again, this::closeUpdater);
         rootFrame.addView(updater, new FrameLayout.LayoutParams(-1, -1));
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (goOn) updater.resume(mine);
@@ -2517,7 +2559,7 @@ public class MainActivity extends Activity implements Looks.Lit {
                 if (updBusy || updBtn == null) return;
                 updVersion = v;
                 if (v != null) hp().edit().putString("upddone", v).apply();
-                updBtn.setText(v != null ? "Zainstaluj " + v : "Sprawdź aktualizacje");
+                updBtn.setText(v != null ? "Zainstaluj " + v : "Aktualizacje");
                 updateFooter();
             });
         }).start();
@@ -3107,6 +3149,7 @@ public class MainActivity extends Activity implements Looks.Lit {
         List<View> rows = new ArrayList<>();
         rows.add(ccRow("Informacje o telewizorze", 19, this::showTvInfo));
         rows.add(ccRow("Aktualizacja systemu", 29, this::showUpdateInfo));
+        rows.add(ccRow("Aktualizacja launchera", 29, () -> { closeSheet(false); showLauncherUpdate(); }));
         rows.add(ccRow("Pamięć i miejsce", 22, this::showStorageInfo));
         rows.add(ccRow("Sieć", 3, this::showNetInfo));
         for (String[] it : links) { final String cls = it[1]; rows.add(ccRow(it[0], 27, () -> ccGo(cls))); }
@@ -3964,6 +4007,7 @@ public class MainActivity extends Activity implements Looks.Lit {
         if (idle || !resumedNow) return;
         if (updater != null || sheet != null || grabPkg != null || introActive || scroll.getScrollY() > 0) { kickIdle(); return; }
         idle = true;
+        handler.removeCallbacks(autoInstall); handler.postDelayed(autoInstall, 10 * 60_000L);
         idleClock.setText(new SimpleDateFormat(android.text.format.DateFormat.is24HourFormat(this) ? "H:mm" : "h:mm", Locale.getDefault()).format(new java.util.Date()));
         idleCaption.setText(wallCaption.toUpperCase(Locale.getDefault()));
         String dl = date.getText().toString();

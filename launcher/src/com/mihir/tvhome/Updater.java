@@ -35,7 +35,7 @@ import java.util.zip.ZipFile;
  *  The work is done by a shell script started through the TV's own adbd. It outlives the launcher, which Android kills when it
  *  replaces it; the script writes its steps to update.log and the new launcher picks the screen up from there. */
 final class Updater extends FrameLayout {
-    static final String K_FROM = "updfrom", K_TO = "updto";
+    static final String K_FROM = "updfrom", K_TO = "updto", K_AGAIN = "updagain";
     /** True while an update runs: nothing may be cleaned up or put to sleep meanwhile. */
     static volatile boolean active;
 
@@ -46,6 +46,7 @@ final class Updater extends FrameLayout {
 
     private final Sheet.Skin skin;
     private final String from, to;
+    private final boolean again; // the installed version once more, from its own file
     private final Runnable onClose;
     private final Handler h = new Handler(Looper.getMainLooper());
     private final Mark[] marks = new Mark[STEPS.length];
@@ -73,13 +74,13 @@ final class Updater extends FrameLayout {
     }
 
     private static void forget(Context c) {
-        prefs(c).edit().remove(K_FROM).remove(K_TO).commit();
+        prefs(c).edit().remove(K_FROM).remove(K_TO).remove(K_AGAIN).commit();
         log(c).delete();
     }
 
-    Updater(Context c, Sheet.Skin skin, String from, String to, Runnable onClose) {
+    Updater(Context c, Sheet.Skin skin, String from, String to, boolean again, Runnable onClose) {
         super(c);
-        this.skin = skin; this.from = from; this.to = to; this.onClose = onClose;
+        this.skin = skin; this.from = from; this.to = to; this.again = again; this.onClose = onClose;
         setBackgroundColor(0xB3000000);
         setClickable(true);
         LinearLayout box = new LinearLayout(c);
@@ -92,10 +93,10 @@ final class Updater extends FrameLayout {
             @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(Sheet.RADIUS)); }
         });
         title = skin.text(24, "sans-serif-light", Color.WHITE);
-        title.setText("Aktualizacja launchera");
+        title.setText(heading());
         box.addView(title);
         TextView ver = skin.text(14, "sans-serif", 0xB3FFFFFF);
-        ver.setText("TV Home " + from + "  →  " + to);
+        ver.setText(again ? "TV Home " + to + "  ·  ustawienia i dock zostają" : "TV Home " + from + "  →  " + to);
         ver.setPadding(0, dp(3), 0, 0);
         box.addView(ver);
         bar = new Bar(c);
@@ -109,7 +110,7 @@ final class Updater extends FrameLayout {
             marks[i] = new Mark(c);
             names[i] = skin.text(15, "sans-serif", 0x80FFFFFF);
             notes[i] = skin.text(12, "sans-serif", 0x99FFFFFF);
-            names[i].setText(STEPS[i]);
+            names[i].setText(i == 0 && again ? "Przygotowanie pliku" : STEPS[i]);
             left.addView(row(c, marks[i], names[i], notes[i]));
         }
         cols.addView(left, new LinearLayout.LayoutParams(0, -2, 1.08f));
@@ -155,13 +156,16 @@ final class Updater extends FrameLayout {
 
     // ---- the run
 
+    private String heading() { return again ? "Ponowna instalacja" : "Aktualizacja launchera"; }
+    private File file() { return again ? new File(getContext().getApplicationInfo().sourceDir) : apk(getContext()); }
+
     void begin() {
         active = true;
         failed = ended = false;
-        title.setText("Aktualizacja launchera");
-        prefs(getContext()).edit().putString(K_FROM, from).putString(K_TO, to).commit();
+        title.setText(heading());
+        prefs(getContext()).edit().putString(K_FROM, from).putString(K_TO, to).putBoolean(K_AGAIN, again).commit();
         log(getContext()).delete();
-        File f = apk(getContext());
+        File f = file();
         notes[0].setText(mb(f.length()));
         go(CHECK);
         new Thread(() -> {
@@ -184,10 +188,10 @@ final class Updater extends FrameLayout {
     /** The new launcher (or a restarted old one) goes on where the previous screen ended. */
     void resume(String mine) {
         active = true;
-        File f = apk(getContext());
+        File f = file();
         if (f.exists()) notes[0].setText(mb(f.length()));
         notes[CHECK].setText("podpis zgodny");
-        final boolean fresh = mine.equals(to);
+        final boolean fresh = mine.equals(to) && (!again || read(getContext()).contains("ok"));
         go(fresh ? TUNE : INSTALL);
         new Thread(() -> {
             try {
@@ -210,11 +214,14 @@ final class Updater extends FrameLayout {
                 + "' >/dev/null 2>&1 </dev/null & sleep 1"; // adbd kills what has not detached yet when the shell ends
     }
 
+    private static String read(Context c) {
+        try { return new String(java.nio.file.Files.readAllBytes(log(c).toPath()), StandardCharsets.UTF_8); } catch (Exception e) { return ""; }
+    }
+
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (ended || gone) return;
-            String s = "";
-            try { s = new String(java.nio.file.Files.readAllBytes(log(getContext()).toPath()), StandardCharsets.UTF_8); } catch (Exception ignored) { }
+            String s = read(getContext());
             int at = s.indexOf("fail ");
             if (at >= 0) { fail(explain(s.substring(at + 5).trim())); return; }
             if (s.contains("done")) { ready(); return; }
@@ -244,8 +251,8 @@ final class Updater extends FrameLayout {
         go(READY);
         ended = true; active = false;
         forget(getContext());
-        apk(getContext()).delete();
-        title.setText("Gotowe. Masz wersję " + to);
+        if (!again) apk(getContext()).delete();
+        title.setText(again ? "Gotowe. Wersja " + to + " jest zainstalowana od nowa" : "Gotowe. Masz wersję " + to);
         foot.setText("OK zamyka to okno");
         h.postDelayed(this::close, 12_000);
     }
@@ -257,7 +264,7 @@ final class Updater extends FrameLayout {
         marks[at].set(FAIL);
         for (Mark m : partMarks) m.set(WAIT);
         forget(getContext());
-        title.setText("Aktualizacja się nie udała");
+        title.setText(again ? "Ponowna instalacja się nie udała" : "Aktualizacja się nie udała");
         foot.setText(why + "\nOK: spróbuj ponownie   ·   WSTECZ: zamknij");
         bar.fail();
     }
@@ -274,7 +281,7 @@ final class Updater extends FrameLayout {
         if (!ended || e.getAction() != KeyEvent.ACTION_UP) return true;
         int k = e.getKeyCode();
         boolean ok = k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER || k == KeyEvent.KEYCODE_NUMPAD_ENTER;
-        if (ok && failed && apk(getContext()).exists()) {
+        if (ok && failed && file().exists()) {
             foot.setText("Nie odłączaj telewizora od prądu.");
             bar.reset(); step = -1;
             begin();
@@ -289,7 +296,7 @@ final class Updater extends FrameLayout {
     private static String verify(Context c, File f) {
         PackageManager pm = c.getPackageManager();
         PackageInfo n = pm.getPackageArchiveInfo(f.getPath(), PackageManager.GET_SIGNATURES);
-        if (n == null) { f.delete(); return "Pobrany plik był uszkodzony i został usunięty. Sprawdź aktualizacje jeszcze raz."; }
+        if (n == null) { if (f.equals(apk(c))) f.delete(); return "Pobrany plik był uszkodzony i został usunięty. Sprawdź aktualizacje jeszcze raz."; }
         if (!c.getPackageName().equals(n.packageName)) return "To nie jest plik tego launchera.";
         try {
             PackageInfo o = pm.getPackageInfo(c.getPackageName(), PackageManager.GET_SIGNATURES);
@@ -341,14 +348,14 @@ final class Updater extends FrameLayout {
         for (Map.Entry<String, long[]> e : p.entrySet()) {
             long[] v = e.getValue();
             if (v[1] == 0) continue;
-            boolean ch = first ? v[2] == 1 : known.contains(e.getKey());
+            boolean ch = again || (first ? v[2] == 1 : known.contains(e.getKey()));
             if (ch) changed.append(e.getKey()).append(';');
             Mark m = new Mark(getContext());
             m.set(installed || step > INSTALL ? DONE : step == INSTALL ? RUN : WAIT);
             partMarks.add(m);
             TextView n = skin.text(15, "sans-serif", ch ? Color.WHITE : 0xA6FFFFFF), t = skin.text(12, "sans-serif", ch ? GREEN : 0x80FFFFFF);
             n.setText(e.getKey());
-            t.setText((ch ? "nowe  ·  " : "bez zmian  ·  ") + mb(v[0]));
+            t.setText((again ? "od nowa  ·  " : ch ? "nowe  ·  " : "bez zmian  ·  ") + mb(v[0]));
             parts.addView(row(getContext(), m, n, t));
         }
         if (first) sp.edit().putString("updparts", changed.toString()).commit();
