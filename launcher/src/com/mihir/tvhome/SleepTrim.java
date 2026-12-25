@@ -46,7 +46,7 @@ final class SleepTrim extends BroadcastReceiver {
     @Override public void onReceive(Context ctx, Intent i) {
         h.removeCallbacks(sweep);
         if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
-            if (!enabled(c)) return;
+            if (!enabled(c) || Updater.active) return;
             awake.acquire(75_000);
             h.postDelayed(sweep, DELAY_MS);
         } else if (awake.isHeld()) awake.release();
@@ -55,7 +55,7 @@ final class SleepTrim extends BroadcastReceiver {
     private void sweep() {
         new Thread(() -> {
             try {
-                if (!pm.isInteractive()) android.util.Log.i("SleepTrim", AutoTrim.run(c, () -> !pm.isInteractive()));
+                if (!pm.isInteractive() && !Updater.active) android.util.Log.i("SleepTrim", AutoTrim.run(c, () -> !pm.isInteractive()));
             } finally { if (awake.isHeld()) try { awake.release(); } catch (RuntimeException ignored) { } }
         }, "SleepTrim").start();
     }

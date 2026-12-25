@@ -229,6 +229,8 @@ public class MainActivity extends Activity implements Looks.Lit {
         applyClockStyle();
         ensureMenuService();
         if ("com.mihir.tvhome.TOGGLE_CC".equals(getIntent().getAction())) handler.postDelayed(this::toggleControl, 400);
+        final boolean updating = Updater.pending(this, myVersion());
+        if (updating) introShown = true;
         if (!introShown) { introShown = true; playIntro(); }
         // Last known "Continue watching" and recommendations: the first frame is complete, the probe only refreshes it.
         android.content.SharedPreferences snap = getSharedPreferences("snap", MODE_PRIVATE);
@@ -241,6 +243,7 @@ public class MainActivity extends Activity implements Looks.Lit {
         pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pf.addDataScheme("package");
         registerReceiver(packages, pf);
+        if (updating) showUpdater(hp().getString(Updater.K_TO, ""), true); else findDownloaded();
     }
 
     @Override
@@ -314,6 +317,7 @@ public class MainActivity extends Activity implements Looks.Lit {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (updater != null) return;
         // Home pressed while already home: jump back to the first dock app.
         if ("com.mihir.tvhome.TOGGLE_CC".equals(intent.getAction())) { toggleControl(); return; }
         if (intent.hasExtra("wxsky")) { // test hook: preview sky variants
@@ -343,6 +347,7 @@ public class MainActivity extends Activity implements Looks.Lit {
 
     @Override
     public void onBackPressed() {
+        if (updater != null) return;
         if (sheet != null) { if (!sheet.pop()) closeSheet(true); return; }
         // Home has nowhere to go back to; Back from the grid returns to the dock.
         if (scroll.getScrollY() > 0 && !dockCards.isEmpty()) dockCards.get(0).requestFocus();
@@ -2471,21 +2476,50 @@ public class MainActivity extends Activity implements Looks.Lit {
                 menuRow("Zainstaluj", 29, this::installUpdate), menuRow("Później", 21, () -> { }));
     }
 
-    /** Silent install through the TV's own adbd (same one-time permission as the reboot button). */
-    private void installUpdate() {
-        final java.io.File apk = updFile();
-        updBtn.setText("Instalowanie…");
+    private Updater updater;
+
+    /** Silent install through the TV's own adbd (same one-time permission as the reboot button), shown step by step. */
+    private void installUpdate() { showUpdater(updVersion, false); }
+
+    private void showUpdater(String to, boolean goOn) {
+        if (updater != null) return;
+        closeSheet(false);
+        String mine = myVersion();
+        updater = new Updater(this, skin, goOn ? hp().getString(Updater.K_FROM, mine) : mine, to, this::closeUpdater);
+        rootFrame.addView(updater, new FrameLayout.LayoutParams(-1, -1));
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (goOn) updater.resume(mine);
+        else {
+            updater.setAlpha(0f);
+            updater.animate().alpha(1f).setDuration(200).start();
+            updater.begin();
+        }
+    }
+
+    private void closeUpdater() {
+        final Updater u = updater;
+        if (u == null) return;
+        updater = null;
+        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        u.animate().alpha(0f).setDuration(180).withEndAction(() -> rootFrame.removeView(u)).start();
+        findDownloaded();
+        kickIdle();
+    }
+
+    /** An update downloaded before a restart is offered again without the network; one already installed is removed. */
+    private void findDownloaded() {
         new Thread(() -> {
-            try {
-                AdbSelf.shell(getFilesDir(), "pm install -r -g '" + apk.getPath() + "'", m -> runOnUiThread(() ->
-                        android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show()));
-            } catch (Throwable t) {
-                android.util.Log.w("TVUpdate", "install failed", t);
-                runOnUiThread(() -> {
-                    updBtn.setText("Zainstaluj " + updVersion);
-                    android.widget.Toast.makeText(this, "Instalacja nie powiodła się (debugowanie sieciowe wyłączone?)", android.widget.Toast.LENGTH_LONG).show();
-                });
-            }
+            java.io.File f = updFile();
+            android.content.pm.PackageInfo n = f.exists() ? getPackageManager().getPackageArchiveInfo(f.getPath(), 0) : null;
+            final String v = n != null && getPackageName().equals(n.packageName) && cmpVer(n.versionName, myVersion()) > 0 ? n.versionName : null;
+            if (v == null && f.exists() && !updBusy) f.delete();
+            runOnUiThread(() -> {
+                if (updBusy || updBtn == null) return;
+                updVersion = v;
+                if (v != null) hp().edit().putString("upddone", v).apply();
+                updBtn.setText(v != null ? "Zainstaluj " + v : "Sprawdź aktualizacje");
+                updateFooter();
+            });
         }).start();
     }
 
@@ -3928,7 +3962,7 @@ public class MainActivity extends Activity implements Looks.Lit {
 
     private void enterIdle() {
         if (idle || !resumedNow) return;
-        if (sheet != null || grabPkg != null || introActive || scroll.getScrollY() > 0) { kickIdle(); return; }
+        if (updater != null || sheet != null || grabPkg != null || introActive || scroll.getScrollY() > 0) { kickIdle(); return; }
         idle = true;
         idleClock.setText(new SimpleDateFormat(android.text.format.DateFormat.is24HourFormat(this) ? "H:mm" : "h:mm", Locale.getDefault()).format(new java.util.Date()));
         idleCaption.setText(wallCaption.toUpperCase(Locale.getDefault()));
@@ -5129,6 +5163,7 @@ public class MainActivity extends Activity implements Looks.Lit {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (updater != null) return updater.key(e);
         if (idle) {
             int k = e.getKeyCode();
             if ((k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT)) {
